@@ -1,5 +1,5 @@
 // アプリ本体を取り置き、電波が弱くても開けるようにする（楽天への問い合わせは取り置かない）
-const VERSION = 'mybook-v1';
+const VERSION = 'mybook-v2';
 const FILES = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
   'js/app.js', 'js/api.js', 'js/config.js', 'js/demo.js',
@@ -20,7 +20,7 @@ self.addEventListener('fetch', (e) => {
   if (url.origin !== location.origin || e.request.method !== 'GET') return;
   // 新しい版を先に取りに行き、つながらない時だけ取り置きを使う
   e.respondWith(
-    fetch(e.request).then((res) => {
+    fetch(e.request, { cache: 'no-cache' }).then((res) => {
       const copy = res.clone();
       caches.open(VERSION).then((c) => c.put(e.request, copy));
       return res;
