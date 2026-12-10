@@ -1,0 +1,534 @@
+// Mybook検索 画面
+import { createStore, nextToBuy } from './lib/store.js';
+import { parseShelfText } from './lib/importText.js';
+import { effectiveDate } from './lib/ebook.js';
+import { KIND_LABEL } from './lib/kind.js';
+import { searchOverview, fetchWork, refreshWork, findWorkForTitle, hasKeys, isDemo, pruneCache, todayISO } from './api.js';
+
+const store = createStore(localStorage);
+const $main = document.getElementById('main');
+const $sheet = document.getElementById('sheet');
+const PER_PAGE = 10;
+const BACKUP_DAYS = 14;
+
+const state = {
+  q: '', results: null, loading: false, error: '',
+  works: new Map(),       // 検索や作品ページで取った作品（本棚に入っていない物も）
+  loadingWork: new Set(),
+  job: null,              // {kind:'refresh'|'import', done, total}
+  importPreview: null,
+};
+
+/* ---------- 小さな道具 ---------- */
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = encodeURIComponent;
+const CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove('show'), 2200);
+}
+function dateText(v) {
+  const d = v && effectiveDate(v);
+  return d ? `${d.label}（${d.source}）` : '未定';
+}
+function shortDate(v) {
+  const d = v && effectiveDate(v);
+  if (!d) return '';
+  const [, m, day] = d.iso.split('-').map(Number);
+  return d.exact ? `${m}/${day}発売` : `${d.label.replace(/^\d+年/, '')}発売`;
+}
+const obi = (kind) => `<span class="obi ${kind}">${KIND_LABEL[kind]}</span>`;
+const ebookjapanUrl = (work, no) => `https://ebookjapan.yahoo.co.jp/search/?keyword=${enc(`${work.title} ${no ?? ''}`.trim())}`;
+const workHref = (key, page) => `#/work/${enc(key)}${page ? `?p=${page}` : ''}`;
+function coverHtml(v, alt) {
+  const ph = `<span class="ph">${v ? esc(v.no) : ''}</span>`;
+  const img = v?.cover ? `<img src="${esc(v.cover)}" alt="${esc(alt)}" loading="lazy" onerror="this.remove()">` : '';
+  return `<div class="cover">${ph}${img}</div>`;
+}
+const latestVol = (w) => w.volumes.filter((v) => v.released).at(-1) ?? w.volumes.at(-1);
+
+/** 一文：「◯◯（漫画）の現在の巻数は27巻で、次巻28巻は2027年3月9日（電子）です。」 */
+function sentence(w) {
+  const now = w.latest != null ? `現在の巻数は${w.latest}巻で、` : 'まだ1冊も発売されていません。';
+  const next = w.next ? `次巻${w.next.no}巻は${dateText(w.next)}です。` : '次巻の発売日はまだ出ていません。';
+  return `${esc(w.title)}（${KIND_LABEL[w.kind]}）の${now}${next}`;
+}
+const getWork = (key) => store.getWork(key) ?? state.works.get(key) ?? null;
+const owned = (key) => store.getWork(key)?.owned ?? [];
+
+/* ---------- 表紙の表示・非表示 ---------- */
+const $coverBtn = document.getElementById('cover-toggle');
+function applyCovers() {
+  const on = store.getSetting('covers', true);
+  document.body.classList.toggle('no-covers', !on);
+  $coverBtn.setAttribute('aria-pressed', String(on));
+  $coverBtn.textContent = on ? '表紙を隠す' : '表紙を出す';
+}
+$coverBtn.addEventListener('click', () => { store.setSetting('covers', !store.getSetting('covers', true)); applyCovers(); });
+
+/* ---------- 画面の切り替え ---------- */
+function route() {
+  const [path, query] = location.hash.replace(/^#/, '').split('?');
+  const params = new URLSearchParams(query);
+  const parts = path.split('/').filter(Boolean);
+  const tab = parts[0] || 'shelf';
+  document.querySelectorAll('.tabbar a').forEach((a) => a.toggleAttribute('aria-current', a.dataset.tab === tab || (tab === 'work' && a.dataset.tab === (state.fromTab || 'search'))));
+  document.querySelectorAll('.tabbar a[aria-current]').forEach((a) => a.setAttribute('aria-current', 'page'));
+  if (tab !== 'work') state.fromTab = tab;
+  closeSheet();
+  if (tab === 'work') return renderWork(decodeURIComponent(parts.slice(1).join('/')), Number(params.get('p')) || 0);
+  if (tab === 'search') return renderSearch();
+  if (tab === 'upcoming') return renderUpcoming();
+  if (tab === 'settings') return renderSettings();
+  return renderShelf();
+}
+window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
+
+/* ---------- 本棚 ---------- */
+function isIOS() { return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
+function standalone() { return navigator.standalone === true || matchMedia('(display-mode: standalone)').matches; }
+
+function notices() {
+  let h = '';
+  if (!hasKeys()) {
+    h += `<div class="note warn"><h3>楽天の鍵が未設定です</h3>本の情報を取りに行けません。<code>js/config.js</code> に鍵を入れてください。お試しは <a href="?demo=1#/search">お試し版</a> で見られます。</div>`;
+  }
+  if (isIOS() && !standalone() && !store.getSetting('hideInstall', false)) {
+    h += `<div class="note"><h3>ホーム画面に追加してください</h3>
+      ブラウザのまま使うと、しばらく開かない間に記録が消えることがあります。
+      <ol><li>画面の下にある共有ボタン（四角から上向きの矢印）を押す</li>
+      <li>「ホーム画面に追加」を押す</li><li>右上の「追加」を押す</li></ol>
+      <button class="btn ghost small" data-act="hide-install">閉じる</button></div>`;
+  }
+  const last = store.getSetting('lastExport', 0);
+  if (store.listWorks().length && Date.now() - last > BACKUP_DAYS * 864e5) {
+    h += `<div class="note"><h3>記録をファイルに保存しましょう</h3>機種変更や故障に備えて、${last ? '前回の保存から2週間たちました' : 'まだ一度も保存していません'}。
+      <div class="row-actions"><button class="btn small" data-act="export">記録をファイルに保存</button></div></div>`;
+  }
+  return h;
+}
+
+function hasNew(w) {
+  const o = w.owned ?? [];
+  return o.length > 0 && w.latest != null && w.latest > Math.max(...o);
+}
+
+function shelfRow(w) {
+  const lv = latestVol(w);
+  const buy = nextToBuy(w, w.owned);
+  const total = w.latest ?? 0;
+  return `<li><a class="work ${w.kind}" href="${workHref(w.key)}">
+    ${coverHtml(lv, `${w.title} ${lv?.no ?? ''}巻の表紙`)}
+    <div>${obi(w.kind)}
+      <p class="title">${esc(w.title)}</p>
+      <div class="meta"><span>${w.owned.length} / ${total}巻を持っている</span>
+        ${buy ? `<span>次に買う：${buy}巻</span>` : '<span>そろっています</span>'}
+        ${hasNew(w) ? '<span class="new">新刊あり</span>' : ''}
+        ${w.next ? `<span>次巻 ${esc(shortDate(w.next))}</span>` : ''}</div>
+    </div></a></li>`;
+}
+
+function renderShelf() {
+  const filter = store.getSetting('shelfFilter', 'all');
+  const t = store.totals();
+  const works = store.listWorks()
+    .filter((w) => filter === 'all' || w.kind === filter)
+    .sort((a, b) => (hasNew(b) - hasNew(a)) || a.title.localeCompare(b.title, 'ja'));
+  const pending = store.getSetting('refreshQueue', []);
+  const chip = (v, label) => `<button class="chip" data-filter="${v}" aria-pressed="${filter === v}">${label}</button>`;
+  const job = state.job?.kind === 'refresh' ? state.job : null;
+  $main.innerHTML = `${notices()}
+    <h1>本棚</h1>
+    <div class="totals"><div class="k-manga"><b>${t.manga}</b>冊<br><span class="muted">漫画</span></div>
+      <div class="k-novel"><b>${t.novel}</b>冊<br><span class="muted">小説</span></div></div>
+    <div class="chips">${chip('all', 'すべて')}${chip('manga', '漫画')}${chip('novel', '小説')}</div>
+    ${store.listWorks().length ? `<div class="row-actions">
+      ${job ? `<span class="muted">新刊を確かめています… ${job.done} / ${job.total} 作品</span>`
+        : pending.length ? `<button class="btn small" data-act="refresh-resume">新刊の確認を続きから（残り${pending.length}作品）</button>`
+        : `<button class="btn ghost small" data-act="refresh">新刊が出ていないか確かめる</button>`}
+    </div>${job ? `<div class="progress"><i style="width:${(job.done / job.total) * 100}%"></i></div>` : ''}` : ''}
+    ${works.length ? `<ul class="works">${works.map(shelfRow).join('')}</ul>`
+      : `<div class="empty"><p>まだ本棚に作品がありません。<br>検索して「本棚に入れる」を押すか、設定から ebookjapan の本棚を取り込めます。</p>
+         <a class="btn" href="#/search">作品を検索する</a></div>`}`;
+}
+
+async function runRefresh(keys) {
+  if (state.job) return;
+  store.setSetting('refreshQueue', keys);
+  state.job = { kind: 'refresh', done: 0, total: keys.length };
+  rerender('shelf');
+  let failed = 0;
+  for (const key of keys) {
+    const w = store.getWork(key);
+    if (w) {
+      try { store.saveWork(await refreshWork(w)); } catch (e) { failed++; if (/鍵|インターネット/.test(e.message)) { toast(e.message); break; } }
+    }
+    state.job.done++;
+    store.setSetting('refreshQueue', store.getSetting('refreshQueue', []).filter((k) => k !== key));
+    rerender('shelf');
+  }
+  const left = store.getSetting('refreshQueue', []).length;
+  state.job = null;
+  toast(left ? `途中で止まりました（残り${left}作品）` : failed ? `確かめ終わりました（${failed}作品は取れませんでした）` : '新刊の確認が終わりました');
+  rerender('shelf');
+}
+function rerender(tab) {
+  const cur = (location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]) || 'shelf';
+  if (cur === tab) route();
+}
+
+/* ---------- 検索 ---------- */
+function resultRow(w) {
+  const lv = latestVol(w);
+  const o = owned(w.key);
+  return `<li><a class="work ${w.kind}" href="${workHref(w.key)}">
+    ${coverHtml(lv, `${w.title} ${lv?.no ?? ''}巻の表紙`)}
+    <div>${obi(w.kind)}
+      <p class="title">${esc(w.title)}</p>
+      <p class="sentence">${sentence(w)}</p>
+      <div class="meta">${store.hasWork(w.key) ? `<span>本棚にあります・${o.length}冊を持っている</span>` : '<span>押すと全部の巻を表示</span>'}</div>
+    </div></a></li>`;
+}
+
+function renderSearch() {
+  const r = state.results;
+  $main.innerHTML = `<h1>検索</h1>
+    <form class="searchbox" role="search" data-form="search">
+      <label class="sr-only" for="q">作品名</label>
+      <input id="q" name="q" type="search" enterkeyhint="search" placeholder="作品名（例：転スラ）" value="${esc(state.q)}" autocomplete="off">
+      <button class="btn" type="submit">検索</button>
+    </form>
+    <p class="muted">漫画版と小説版を分けて表示します。</p>
+    ${state.loading ? '<p class="muted">探しています…</p>' : ''}
+    ${state.error ? `<p class="error">${esc(state.error)}</p>` : ''}
+    ${r && !state.loading ? (r.length ? `<ul class="works">${r.map(resultRow).join('')}</ul>`
+      : `<div class="empty"><p>「${esc(state.q)}」に合う漫画・小説が見つかりませんでした。<br>作品名を省略せずに入れると見つかりやすくなります。</p></div>`) : ''}`;
+  if (!r && !state.loading) document.getElementById('q').focus();
+}
+
+async function doSearch(q) {
+  state.q = q.trim();
+  if (!state.q) return;
+  state.loading = true; state.error = ''; renderSearch();
+  try {
+    state.results = await searchOverview(state.q);
+    for (const w of state.results) if (!state.works.has(w.key) || !store.hasWork(w.key)) state.works.set(w.key, w);
+  } catch (e) {
+    state.error = e.message; state.results = null;
+  }
+  state.loading = false;
+  rerender('search');
+}
+
+/* ---------- 作品ページ ---------- */
+function renderWork(key, page) {
+  const w = getWork(key);
+  if (!w) {
+    // 読み込み直した時など：作品の目印（漫画:題名）からもう一度取りに行く
+    const [kind, ...rest] = key.split(':');
+    const title = rest.join(':');
+    if (!state.loadingWork.has(key) && state.missing !== key && title && hasKeys()) {
+      state.loadingWork.add(key);
+      fetchWork(title, kind, null).then((got) => {
+        if (got) state.works.set(key, { ...got, fullAt: Date.now() });
+        else state.missing = key;
+      }).catch((e) => toast(e.message)).finally(() => { state.loadingWork.delete(key); route(); });
+    }
+    $main.innerHTML = `<a class="back" href="#/search">← 検索へ戻る</a>
+      <p>${state.loadingWork.has(key) ? '作品の情報を取りに行っています…' : '作品が見つかりません。もう一度検索してください。'}</p>`;
+    return;
+  }
+  loadFullWork(w);
+  const o = owned(key);
+  const pages = Math.max(1, Math.ceil(w.volumes.length / PER_PAGE));
+  const firstMissing = w.volumes.findIndex((v) => !o.includes(v.no));
+  const p = Math.min(pages, page || Math.floor(Math.max(0, firstMissing) / PER_PAGE) + 1);
+  const shown = w.volumes.slice((p - 1) * PER_PAGE, p * PER_PAGE);
+  const inShelf = store.hasWork(key);
+  const buy = nextToBuy(w, o);
+  const back = state.fromTab && state.fromTab !== 'work' ? state.fromTab : 'search';
+  $main.innerHTML = `<a class="back" href="#/${back}">← ${{ shelf: '本棚', search: '検索結果', upcoming: '発売予定' }[back] ?? '戻る'}</a>
+    ${obi(w.kind)}
+    <h1>${esc(w.title)}</h1>
+    <p>${sentence(w)}</p>
+    <div class="headline"><span class="num">${o.length}<small>冊</small></span>
+      <span class="of">/ ${w.latest ?? 0}巻を持っている${buy ? `・次に買う ${buy}巻` : ''}</span></div>
+    <div class="row-actions">
+      ${inShelf ? '<button class="btn ghost small" data-act="remove">本棚から外す</button>'
+        : `<button class="btn small ${w.kind}" data-act="add">本棚に入れる</button>`}
+      <form class="uptoform" data-form="upto"><label for="upto">1巻から</label>
+        <input id="upto" name="n" type="number" inputmode="numeric" min="1" max="${w.volumes.at(-1)?.no ?? 999}" value="${w.latest ?? ''}">
+        <span>巻まで</span><button class="btn ghost small" type="submit">持っている</button></form>
+    </div>
+    ${state.loadingWork.has(key) ? '<p class="muted">全部の巻を取りに行っています…</p>' : ''}
+    <ul class="grid">${shown.map((v) => `<li class="vol ${v.released ? '' : 'upcoming'}">
+      <button class="open" data-vol="${v.no}" aria-label="${v.no}巻の詳しい情報">${coverHtml(v, `${w.title} ${v.no}巻の表紙`)}</button>
+      <button class="own" data-own="${v.no}" aria-pressed="${o.includes(v.no)}" aria-label="${v.no}巻を持っている">${CHECK}</button>
+      <div class="label"><b>${v.no}巻</b>${v.released ? '' : `<span class="date">${esc(shortDate(v))}</span>`}</div>
+    </li>`).join('')}</ul>
+    ${pages > 1 ? `<nav class="pager" aria-label="ページ">${Array.from({ length: pages }, (_, i) => {
+      const a = i * PER_PAGE; const from = w.volumes[a]?.no; const to = w.volumes[Math.min(a + PER_PAGE, w.volumes.length) - 1]?.no;
+      return `<a href="${workHref(key, i + 1)}" ${i + 1 === p ? 'aria-current="page"' : ''}>${from}–${to}</a>`;
+    }).join('')}</nav>` : ''}`;
+  $main.dataset.work = key;
+}
+
+async function loadFullWork(w) {
+  const key = w.key;
+  const fresh = Date.now() - (w.fullAt ?? 0) < 864e5;
+  if (fresh || state.loadingWork.has(key) || !hasKeys()) return;
+  state.loadingWork.add(key);
+  try {
+    const full = await fetchWork(w.title, w.kind, w);
+    if (full) {
+      const done = { ...full, fullAt: Date.now() };
+      if (store.hasWork(key)) store.saveWork(done);
+      state.works.set(key, done);
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+  state.loadingWork.delete(key);
+  if (location.hash.startsWith(`#/work/${enc(key)}`)) route();
+}
+
+function ensureInShelf(key) {
+  if (store.hasWork(key)) return;
+  const w = getWork(key);
+  store.saveWork(w);
+  toast('本棚に入れました');
+}
+
+/* ---------- 巻の詳しい情報 ---------- */
+function openSheet(key, no) {
+  const w = getWork(key);
+  const v = w?.volumes.find((x) => x.no === no);
+  if (!v) return;
+  const has = owned(key).includes(no);
+  $sheet.querySelector('.sheet-panel').innerHTML = `
+    <div class="head">${coverHtml(v, `${w.title} ${no}巻の表紙`)}
+      <div>${obi(w.kind)}<h2 id="sheet-title">${esc(w.title)} ${no}巻</h2>
+        <dl class="dates"><dt>紙</dt><dd>${esc(v.salesDate?.label ?? '未定')}</dd>
+          <dt>電子</dt><dd>${esc(v.ebookDate?.label ?? '未定')}</dd></dl>
+        <p class="muted">${v.released ? '発売済み' : 'まだ発売前です'}</p></div></div>
+    <div class="row-actions">
+      <button class="btn ${has ? 'ghost' : w.kind}" data-sheet-own="${no}">${has ? '持っていないに戻す' : '持っている'}</button>
+      <a class="btn ghost" href="${ebookjapanUrl(w, no)}" target="_blank" rel="noopener">ebookjapanで開く</a>
+    </div>
+    <button class="btn ghost small" data-close style="width:100%">閉じる</button>`;
+  $sheet.dataset.key = key;
+  $sheet.hidden = false;
+  $sheet.querySelector('[data-sheet-own]').focus();
+}
+function closeSheet() { $sheet.hidden = true; }
+$sheet.addEventListener('click', (e) => {
+  if (e.target.closest('[data-close]')) return closeSheet();
+  const b = e.target.closest('[data-sheet-own]');
+  if (b) {
+    const key = $sheet.dataset.key;
+    ensureInShelf(key);
+    store.toggleOwned(key, Number(b.dataset.sheetOwn));
+    closeSheet();
+    route();
+  }
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+
+/* ---------- 発売予定 ---------- */
+function renderUpcoming() {
+  const list = store.listWorks().filter((w) => w.next)
+    .map((w) => ({ w, d: effectiveDate(w.next) }))
+    .sort((a, b) => (a.d?.iso ?? '9999').localeCompare(b.d?.iso ?? '9999'));
+  const wd = ['日', '月', '火', '水', '木', '金', '土'];
+  $main.innerHTML = `<h1>発売予定</h1>
+    <p class="muted">本棚にある作品の次の巻です。電子版の発売日を出し、まだ分からない時は紙の本の日付を出します。</p>
+    ${list.length ? `<ul class="cal">${list.map(({ w, d }) => {
+      const dt = d ? new Date(`${d.iso}T00:00:00`) : null;
+      const day = d?.exact ? `${dt.getMonth() + 1}/${dt.getDate()}<small>${dt.getFullYear()}年 ${wd[dt.getDay()]}曜<br>${d.source}</small>`
+        : `<span style="font-size:17px">${esc(d?.label ?? '未定')}</span><small>${esc(d?.source ?? '')}</small>`;
+      return `<li><div class="day">${day}</div><a href="${workHref(w.key)}">${obi(w.kind)}
+        <div class="t">${esc(w.title)} ${w.next.no}巻</div><div class="muted">${w.owned.length}冊を持っている</div></a></li>`;
+    }).join('')}</ul>`
+      : '<div class="empty"><p>本棚の作品に、発売予定の巻はまだありません。<br>本棚で「新刊が出ていないか確かめる」を押すと、最新の予定を取りに行きます。</p></div>'}`;
+}
+
+/* ---------- 設定 ---------- */
+function renderSettings() {
+  const job = state.job?.kind === 'import' ? state.job : null;
+  const pending = store.getSetting('importQueue', []);
+  const prev = state.importPreview;
+  const last = store.getSetting('lastExport', 0);
+  const notFound = store.getSetting('importNotFound', []);
+  $main.innerHTML = `<h1>設定</h1>
+    <section class="setting"><h2>ebookjapan の本棚を取り込む</h2>
+      <p class="muted">持っている巻に、まとめて印を付けます。パスワードは使いません。</p>
+      <ol class="muted"><li>ebookjapan で本棚の画面を開く</li><li>本棚の文字を長押しして、全部選んでコピーする</li><li>下の欄に貼り付けて「読み取る」を押す</li></ol>
+      ${job ? `<p>取り込んでいます… ${job.done} / ${job.total} 作品</p><div class="progress"><i style="width:${(job.done / job.total) * 100}%"></i></div>`
+        : pending.length ? `<div class="row-actions"><button class="btn" data-act="import-resume">取り込みを続きから（残り${pending.length}作品）</button></div>`
+        : prev ? `<p>${prev.entries.length}作品を読み取りました${prev.skipped ? `（読み取れなかった行：${prev.skipped}行）` : ''}。入れない物は印を外してください。</p>
+          <ul class="checklist">${prev.entries.map((e, i) => `<li><label><input type="checkbox" data-pick="${i}" checked>
+            <span>${esc(e.title)}<br><span class="muted">${e.volumes.join('・')}巻</span></span></label></li>`).join('')}</ul>
+          <div class="row-actions"><button class="btn" data-act="import-run">本棚に入れる</button><button class="btn ghost" data-act="import-cancel">やめる</button></div>`
+        : `<label class="sr-only" for="shelf-text">本棚の文字</label><textarea id="shelf-text" placeholder="ここに貼り付け"></textarea>
+          <div class="row-actions"><button class="btn" data-act="import-parse">読み取る</button></div>`}
+      ${notFound.length && !job ? `<p class="muted">見つからなかった作品：${notFound.map(esc).join('、')}<br>検索の画面で、作品名を変えて探してください。</p>` : ''}
+    </section>
+    <section class="setting"><h2>記録の保存</h2>
+      <p class="muted">機種変更に備えて、持っている巻の記録をファイルに保存できます。${last ? `前回の保存：${new Date(last).toLocaleDateString('ja-JP')}` : 'まだ一度も保存していません。'}</p>
+      <div class="row-actions"><button class="btn" data-act="export">記録をファイルに保存</button>
+        <label class="btn ghost">ファイルから戻す<input type="file" accept="application/json,.json" data-act="import-file" hidden></label></div>
+    </section>
+    <section class="setting"><h2>表紙</h2>
+      <div class="row-actions"><button class="btn ghost" data-act="covers">${store.getSetting('covers', true) ? '表紙を隠す' : '表紙を出す'}</button></div>
+    </section>
+    <section class="setting"><h2>取り置いた本の情報</h2>
+      <p class="muted">本の情報は1日取り置いています。最新の情報をすぐに見たい時に消してください。</p>
+      <div class="row-actions"><button class="btn ghost" data-act="clear-cache">取り置きを消す</button></div>
+    </section>
+    <p class="muted" style="margin-top:20px">Mybook検索${isDemo ? '（お試し版）' : ''}・本の情報：楽天ブックス／楽天Kobo</p>`;
+}
+
+async function runImport(entries) {
+  if (state.job) return;
+  store.setSetting('importQueue', entries);
+  store.setSetting('importNotFound', []);
+  state.importPreview = null;
+  state.job = { kind: 'import', done: 0, total: entries.length };
+  rerender('settings');
+  for (const e of entries) {
+    try {
+      const w = await findWorkForTitle(e.title, Math.max(...e.volumes));
+      if (w) {
+        if (!store.hasWork(w.key)) store.saveWork(w);
+        store.setOwned(w.key, [...owned(w.key), ...e.volumes]);
+      } else {
+        store.setSetting('importNotFound', [...store.getSetting('importNotFound', []), e.title]);
+      }
+    } catch (err) {
+      if (/鍵|インターネット/.test(err.message)) { toast(err.message); break; }
+    }
+    state.job.done++;
+    store.setSetting('importQueue', store.getSetting('importQueue', []).filter((x) => x.title !== e.title));
+    rerender('settings');
+  }
+  const left = store.getSetting('importQueue', []).length;
+  state.job = null;
+  toast(left ? `途中で止まりました（残り${left}作品）` : '取り込みが終わりました');
+  rerender('settings');
+}
+
+async function exportFile() {
+  const text = store.exportJSON();
+  const name = `mybook-${todayISO()}.json`;
+  const file = new File([text], name, { type: 'application/json' });
+  try {
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'Mybook検索の記録' });
+      toast('保存しました');
+      return route();
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast('保存しました');
+  route();
+}
+
+/* ---------- 押した時の動き ---------- */
+document.addEventListener('submit', (e) => {
+  const f = e.target.closest('[data-form]');
+  if (!f) return;
+  e.preventDefault();
+  if (f.dataset.form === 'search') {
+    f.querySelector('input').blur();
+    doSearch(f.q.value);
+  }
+  if (f.dataset.form === 'upto') {
+    const n = Number(f.n.value);
+    if (!n || n < 1) return toast('巻数を入れてください');
+    const key = $main.dataset.work;
+    ensureInShelf(key);
+    store.ownedUpTo(key, n);
+    toast(`1巻から${n}巻まで「持っている」にしました`);
+    route();
+  }
+});
+
+document.addEventListener('change', async (e) => {
+  if (e.target.matches('[data-act="import-file"]')) {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      store.importJSON(await f.text());
+      toast('記録を戻しました');
+      applyCovers();
+    } catch (err) {
+      toast(err.message.includes('Mybook') ? err.message : 'このファイルは読み込めません');
+    }
+    route();
+  }
+});
+
+$main.addEventListener('click', (e) => {
+  const filter = e.target.closest('[data-filter]');
+  if (filter) { store.setSetting('shelfFilter', filter.dataset.filter); return route(); }
+
+  const own = e.target.closest('[data-own]');
+  if (own) {
+    const key = $main.dataset.work;
+    ensureInShelf(key);
+    store.toggleOwned(key, Number(own.dataset.own));
+    own.setAttribute('aria-pressed', String(owned(key).includes(Number(own.dataset.own))));
+    const h = $main.querySelector('.headline .num');
+    if (h) h.innerHTML = `${owned(key).length}<small>冊</small>`;
+    return;
+  }
+  const vol = e.target.closest('[data-vol]');
+  if (vol) return openSheet($main.dataset.work, Number(vol.dataset.vol));
+
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  if (!act) return;
+  const key = $main.dataset.work;
+  switch (act) {
+    case 'add': ensureInShelf(key); route(); break;
+    case 'remove':
+      if (confirm('本棚から外しますか？持っている巻の記録も消えます。')) { store.removeWork(key); toast('本棚から外しました'); route(); }
+      break;
+    case 'hide-install': store.setSetting('hideInstall', true); route(); break;
+    case 'export': exportFile(); break;
+    case 'refresh': runRefresh(store.listWorks().map((w) => w.key)); break;
+    case 'refresh-resume': runRefresh(store.getSetting('refreshQueue', [])); break;
+    case 'covers': store.setSetting('covers', !store.getSetting('covers', true)); applyCovers(); route(); break;
+    case 'clear-cache': pruneCache(true); toast('取り置きを消しました'); break;
+    case 'import-parse': {
+      const r = parseShelfText(document.getElementById('shelf-text').value);
+      if (!r.entries.length) { toast('作品名と巻数を読み取れませんでした'); break; }
+      state.importPreview = r; route(); break;
+    }
+    case 'import-cancel': state.importPreview = null; route(); break;
+    case 'import-run': {
+      const picked = [...$main.querySelectorAll('[data-pick]')].filter((c) => c.checked).map((c) => state.importPreview.entries[+c.dataset.pick]);
+      if (!picked.length) { toast('1つ以上選んでください'); break; }
+      runImport(picked); break;
+    }
+    case 'import-resume': runImport(store.getSetting('importQueue', [])); break;
+    default: break;
+  }
+});
+
+/* ---------- はじめに ---------- */
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+pruneCache();
+applyCovers();
+route();
