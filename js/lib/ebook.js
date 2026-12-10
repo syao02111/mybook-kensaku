@@ -2,6 +2,7 @@
 import { parseVolume, baseTitle } from './volume.js';
 import { parseSalesDate } from './date.js';
 import { summarize } from './series.js';
+import { kindOf } from './kind.js';
 
 /** 判断に使う日付：電子があれば電子、無ければ紙 */
 export function effectiveDate(v) {
@@ -15,6 +16,8 @@ export function attachEbookDates(work, koboItems, today) {
   for (const it of koboItems) {
     if (!it?.title || /分冊|単話|話売り/.test(it.title)) continue;
     if (baseTitle(it.title) !== work.title) continue;
+    // 漫画と小説で題名が同じ作品があるので、種類が合う物だけ使う（分からない物は使わない）
+    if (kindOf(it) !== work.kind) continue;
     const d = parseSalesDate(it.salesDate);
     if (d) byNo.set(parseVolume(it.title) ?? 1, d);
   }
