@@ -2,6 +2,9 @@
 import { createStore, nextToBuy } from './lib/store.js';
 import { parseShelfText } from './lib/importText.js';
 import { runImportQueue, enqueueImport } from './lib/importer.js';
+import { createWakeKeeper } from './lib/wake.js';
+
+const wake = createWakeKeeper(navigator);
 import { effectiveDate } from './lib/ebook.js';
 import { KIND_LABEL } from './lib/kind.js';
 import { searchOverview, fetchWork, refreshWork, findWorkForTitle, hasKeys, hasEbookDates, sourceName, pruneCache, todayISO } from './api.js';
@@ -436,6 +439,7 @@ function startImport() {
   state.importJob = { done: 0, total: left, waitingMs: 0 };
   const redraw = () => { rerender('settings'); rerender('shelf'); };
   redraw();
+  wake.hold();
   runImportQueue({
     store,
     find: findWorkForTitle,
@@ -449,7 +453,7 @@ function startImport() {
   }).then(() => {
     const miss = store.getSetting('importNotFound', []).length;
     toast(miss ? `取り込みが終わりました（見つからなかった作品：${miss}）` : '取り込みが終わりました');
-  }).catch((e) => toast(e.message)).finally(() => { state.importJob = null; redraw(); });
+  }).catch((e) => toast(e.message)).finally(() => { state.importJob = null; wake.let(); redraw(); });
 }
 function importStatus() {
   const j = state.importJob;
@@ -457,7 +461,7 @@ function importStatus() {
   const wait = j.waitingMs ? `<br>国会図書館が混んでいるので、${Math.round(j.waitingMs / 60000)}分ほど待ってから自動でやり直します。` : '';
   return `<div class="setting"><p>本棚を取り込んでいます… ${j.done} / ${j.total} 作品${wait}</p>
     <div class="progress"><i style="width:${(j.done / Math.max(1, j.total)) * 100}%"></i></div>
-    <p class="muted">アプリを閉じても大丈夫です。次に開いた時に、続きから自動で進みます。</p></div>`;
+    <p class="muted">取り込み中は、画面が自動で消えないようにしています。この画面のまま置いておくと、最後まで進みます。<br>ホーム画面に戻ると止まりますが、次に開いた時に続きから自動で進みます。</p></div>`;
 }
 
 async function exportFile() {
@@ -573,4 +577,8 @@ pruneCache();
 applyCovers();
 route();
 startImport();
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') startImport(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  wake.again();
+  startImport();
+});
