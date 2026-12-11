@@ -1,6 +1,7 @@
 // Mybook検索 画面
 import { createStore, nextToBuy } from './lib/store.js';
 import { parseShelfText } from './lib/importText.js';
+import { runImportQueue } from './lib/importer.js';
 import { effectiveDate } from './lib/ebook.js';
 import { KIND_LABEL } from './lib/kind.js';
 import { searchOverview, fetchWork, refreshWork, findWorkForTitle, hasKeys, hasEbookDates, sourceName, pruneCache, todayISO } from './api.js';
@@ -16,7 +17,8 @@ const state = {
   q: '', results: null, loading: false, error: '',
   works: new Map(),       // 検索や作品ページで取った作品（本棚に入っていない物も）
   loadingWork: new Set(),
-  job: null,              // {kind:'refresh'|'import', done, total}
+  job: null,              // 新刊の確認 {kind:'refresh', done, total}
+  importJob: null,        // 本棚の取り込み {done, total, waitingMs}
   importPreview: null,
 };
 
@@ -147,6 +149,7 @@ function renderShelf() {
     <h1>本棚</h1>
     <div class="totals"><div class="k-manga"><b>${t.manga}</b>冊<br><span class="muted">漫画</span></div>
       <div class="k-novel"><b>${t.novel}</b>冊<br><span class="muted">小説</span></div></div>
+    ${importStatus()}
     <div class="chips">${chip('all', 'すべて')}${chip('manga', '漫画')}${chip('novel', '小説')}</div>
     ${store.listWorks().length ? `<div class="row-actions">
       ${job ? `<span class="muted">新刊を確かめています… ${job.done} / ${job.total} 作品</span>`
@@ -363,8 +366,7 @@ function renderUpcoming() {
 
 /* ---------- 設定 ---------- */
 function renderSettings() {
-  const job = state.job?.kind === 'import' ? state.job : null;
-  const pending = store.getSetting('importQueue', []);
+  const job = state.importJob;
   const prev = state.importPreview;
   const last = store.getSetting('lastExport', 0);
   const notFound = store.getSetting('importNotFound', []);
@@ -372,8 +374,7 @@ function renderSettings() {
     <section class="setting"><h2>ebookjapan の本棚を取り込む</h2>
       <p class="muted">持っている巻に、まとめて印を付けます。パスワードは使いません。</p>
       <ol class="muted"><li>ebookjapan で本棚の画面を開く</li><li>本棚の文字を長押しして、全部選んでコピーする</li><li>下の欄に貼り付けて「読み取る」を押す</li></ol>
-      ${job ? `<p>取り込んでいます… ${job.done} / ${job.total} 作品</p><div class="progress"><i style="width:${(job.done / job.total) * 100}%"></i></div>`
-        : pending.length ? `<div class="row-actions"><button class="btn" data-act="import-resume">取り込みを続きから（残り${pending.length}作品）</button></div>`
+      ${job ? importStatus()
         : prev ? `<p>${prev.entries.length}作品を読み取りました${prev.skipped ? `（読み取れなかった行：${prev.skipped}行）` : ''}。入れない物は印を外してください。</p>
           <ul class="checklist">${prev.entries.map((e, i) => `<li><label><input type="checkbox" data-pick="${i}" checked>
             <span>${esc(e.title)}<br><span class="muted">${e.volumes.join('・')}巻</span></span></label></li>`).join('')}</ul>
@@ -399,33 +400,43 @@ function renderSettings() {
       発売前の本の情報は出版情報登録センター（JPRO）によるものです。表紙：Google Books`}</p>`;
 }
 
-async function runImport(entries) {
-  if (state.job) return;
-  store.setSetting('importQueue', entries);
-  store.setSetting('importNotFound', []);
+/** 取り込み待ちの行列に足して、自動で進める（止まっても次に開いた時に続きから） */
+function runImport(entries) {
+  const queue = store.getSetting('importQueue', []);
+  if (!queue.length) store.setSetting('importNotFound', []);
+  const have = new Set(queue.map((x) => x.title));
+  store.setSetting('importQueue', [...queue, ...entries.filter((e) => !have.has(e.title))]);
   state.importPreview = null;
-  state.job = { kind: 'import', done: 0, total: entries.length };
-  rerender('settings');
-  for (const e of entries) {
-    try {
-      const w = await findWorkForTitle(e.title, Math.max(...e.volumes));
-      if (w) {
-        if (!store.hasWork(w.key)) store.saveWork(w);
-        store.setOwned(w.key, [...owned(w.key), ...e.volumes]);
-      } else {
-        store.setSetting('importNotFound', [...store.getSetting('importNotFound', []), e.title]);
-      }
-    } catch (err) {
-      if (/鍵|インターネット|混み合って/.test(err.message)) { toast(err.message); break; }
-    }
-    state.job.done++;
-    store.setSetting('importQueue', store.getSetting('importQueue', []).filter((x) => x.title !== e.title));
-    rerender('settings');
-  }
+  startImport();
+}
+function startImport() {
   const left = store.getSetting('importQueue', []).length;
-  state.job = null;
-  toast(left ? `途中で止まりました（残り${left}作品）` : '取り込みが終わりました');
-  rerender('settings');
+  if (state.importJob || !left) return;
+  state.importJob = { done: 0, total: left, waitingMs: 0 };
+  const redraw = () => { rerender('settings'); rerender('shelf'); };
+  redraw();
+  runImportQueue({
+    store,
+    find: findWorkForTitle,
+    onProgress: ({ left: rest, waitingMs }) => {
+      const j = state.importJob;
+      if (!waitingMs) j.done++;
+      j.waitingMs = waitingMs ?? 0;
+      j.total = j.done + rest;
+      redraw();
+    },
+  }).then(() => {
+    const miss = store.getSetting('importNotFound', []).length;
+    toast(miss ? `取り込みが終わりました（見つからなかった作品：${miss}）` : '取り込みが終わりました');
+  }).catch((e) => toast(e.message)).finally(() => { state.importJob = null; redraw(); });
+}
+function importStatus() {
+  const j = state.importJob;
+  if (!j) return '';
+  const wait = j.waitingMs ? `<br>国会図書館が混んでいるので、${Math.round(j.waitingMs / 60000)}分ほど待ってから自動でやり直します。` : '';
+  return `<div class="setting"><p>本棚を取り込んでいます… ${j.done} / ${j.total} 作品${wait}</p>
+    <div class="progress"><i style="width:${(j.done / Math.max(1, j.total)) * 100}%"></i></div>
+    <p class="muted">アプリを閉じても大丈夫です。次に開いた時に、続きから自動で進みます。</p></div>`;
 }
 
 async function exportFile() {
@@ -527,7 +538,6 @@ $main.addEventListener('click', (e) => {
       if (!picked.length) { toast('1つ以上選んでください'); break; }
       runImport(picked); break;
     }
-    case 'import-resume': runImport(store.getSetting('importQueue', [])); break;
     default: break;
   }
 });
@@ -539,3 +549,5 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
 pruneCache();
 applyCovers();
 route();
+startImport();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') startImport(); });
