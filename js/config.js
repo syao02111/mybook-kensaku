@@ -5,5 +5,5 @@ export const CONFIG = {
   accessKey: '',
   // 表紙用：Google Books API のキー（無くても動くが、世界共通の無料枠が尽きると表紙が出ない）
   // Google Cloud で「HTTP リファラー」を https://syao02111.github.io/* に制限して使うこと。
-  googleBooksKey: '',
+  googleBooksKey: 'AIzaSyAjlUOmFRvuoYKvMX4mVe281zBhlG-B0o0',
 };
