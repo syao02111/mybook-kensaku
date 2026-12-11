@@ -205,7 +205,7 @@ function renderSearch() {
       <button class="btn" type="submit">検索</button>
     </form>
     <p class="muted">漫画版と小説版を分けて表示します。</p>
-    ${state.loading ? '<p class="muted">探しています…</p>' : ''}
+    ${state.loading ? '<p class="muted">探しています…<br>国会図書館の混み具合によって、30秒ほどかかることがあります。2回目からはすぐに出ます。</p>' : ''}
     ${state.error ? `<p class="error">${esc(state.error)}</p>` : ''}
     ${r && !state.loading ? (r.length ? `<ul class="works">${r.map(resultRow).join('')}</ul>`
       : `<div class="empty"><p>「${esc(state.q)}」に合う漫画・小説が見つかりませんでした。<br>作品名を省略せずに入れると見つかりやすくなります。</p></div>`) : ''}`;
