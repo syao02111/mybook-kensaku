@@ -3,7 +3,8 @@ import { createStore, nextToBuy } from './lib/store.js';
 import { parseShelfText } from './lib/importText.js';
 import { effectiveDate } from './lib/ebook.js';
 import { KIND_LABEL } from './lib/kind.js';
-import { searchOverview, fetchWork, refreshWork, findWorkForTitle, hasKeys, isDemo, pruneCache, todayISO } from './api.js';
+import { searchOverview, fetchWork, refreshWork, findWorkForTitle, hasKeys, hasEbookDates, sourceName, pruneCache, todayISO } from './api.js';
+import { fillCovers } from './covers.js';
 
 const store = createStore(localStorage);
 const $main = document.getElementById('main');
@@ -46,8 +47,10 @@ const ebookjapanUrl = (work, no) => `https://ebookjapan.yahoo.co.jp/search/?keyw
 const workHref = (key, page) => `#/work/${enc(key)}${page ? `?p=${page}` : ''}`;
 function coverHtml(v, alt) {
   const ph = `<span class="ph">${v ? esc(v.no) : ''}</span>`;
-  const img = v?.cover ? `<img src="${esc(v.cover)}" alt="${esc(alt)}" loading="lazy" onerror="this.remove()">` : '';
-  return `<div class="cover">${ph}${img}</div>`;
+  if (v?.cover) return `<div class="cover">${ph}<img src="${esc(v.cover)}" alt="${esc(alt)}" loading="lazy" onerror="this.remove()"></div>`;
+  // 表紙の無い本は、あとで Google Books から探して入れる
+  const wait = v?.isbn && /^\d{10,13}X?$/i.test(v.isbn) ? ` data-isbn="${esc(v.isbn)}" data-alt="${esc(alt)}"` : '';
+  return `<div class="cover"${wait}>${ph}</div>`;
 }
 const latestVol = (w) => w.volumes.filter((v) => v.released).at(-1) ?? w.volumes.at(-1);
 
@@ -67,6 +70,7 @@ function applyCovers() {
   document.body.classList.toggle('no-covers', !on);
   $coverBtn.setAttribute('aria-pressed', String(on));
   $coverBtn.textContent = on ? '表紙を隠す' : '表紙を出す';
+  if (on) fillCovers($main);
 }
 $coverBtn.addEventListener('click', () => { store.setSetting('covers', !store.getSetting('covers', true)); applyCovers(); });
 
@@ -80,11 +84,12 @@ function route() {
   document.querySelectorAll('.tabbar a[aria-current]').forEach((a) => a.setAttribute('aria-current', 'page'));
   if (tab !== 'work') state.fromTab = tab;
   closeSheet();
-  if (tab === 'work') return renderWork(decodeURIComponent(parts.slice(1).join('/')), Number(params.get('p')) || 0);
-  if (tab === 'search') return renderSearch();
-  if (tab === 'upcoming') return renderUpcoming();
-  if (tab === 'settings') return renderSettings();
-  return renderShelf();
+  if (tab === 'work') renderWork(decodeURIComponent(parts.slice(1).join('/')), Number(params.get('p')) || 0);
+  else if (tab === 'search') renderSearch();
+  else if (tab === 'upcoming') renderUpcoming();
+  else if (tab === 'settings') renderSettings();
+  else renderShelf();
+  fillCovers($main);
 }
 window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
 
@@ -94,9 +99,6 @@ function standalone() { return navigator.standalone === true || matchMedia('(dis
 
 function notices() {
   let h = '';
-  if (!hasKeys()) {
-    h += `<div class="note warn"><h3>楽天の鍵が未設定です</h3>本の情報を取りに行けません。<code>js/config.js</code> に鍵を入れてください。お試しは <a href="?demo=1#/search">お試し版</a> で見られます。</div>`;
-  }
   if (isIOS() && !standalone() && !store.getSetting('hideInstall', false)) {
     h += `<div class="note"><h3>ホーム画面に追加してください</h3>
       ブラウザのまま使うと、しばらく開かない間に記録が消えることがあります。
@@ -165,7 +167,7 @@ async function runRefresh(keys) {
   for (const key of keys) {
     const w = store.getWork(key);
     if (w) {
-      try { store.saveWork(await refreshWork(w)); } catch (e) { failed++; if (/鍵|インターネット/.test(e.message)) { toast(e.message); break; } }
+      try { store.saveWork(await refreshWork(w)); } catch (e) { failed++; if (/鍵|インターネット|混み合って/.test(e.message)) { toast(e.message); break; } }
     }
     state.job.done++;
     store.setSetting('refreshQueue', store.getSetting('refreshQueue', []).filter((k) => k !== key));
@@ -313,7 +315,7 @@ function openSheet(key, no) {
     <div class="head">${coverHtml(v, `${w.title} ${no}巻の表紙`)}
       <div>${obi(w.kind)}<h2 id="sheet-title">${esc(w.title)} ${no}巻</h2>
         <dl class="dates"><dt>紙</dt><dd>${esc(v.salesDate?.label ?? '未定')}</dd>
-          <dt>電子</dt><dd>${esc(v.ebookDate?.label ?? '未定')}</dd></dl>
+          ${hasEbookDates() ? `<dt>電子</dt><dd>${esc(v.ebookDate?.label ?? '未定')}</dd>` : ''}</dl>
         <p class="muted">${v.released ? '発売済み' : 'まだ発売前です'}</p></div></div>
     <div class="row-actions">
       <button class="btn ${has ? 'ghost' : w.kind}" data-sheet-own="${no}">${has ? '持っていないに戻す' : '持っている'}</button>
@@ -322,6 +324,7 @@ function openSheet(key, no) {
     <button class="btn ghost small" data-close style="width:100%">閉じる</button>`;
   $sheet.dataset.key = key;
   $sheet.hidden = false;
+  fillCovers($sheet);
   $sheet.querySelector('[data-sheet-own]').focus();
 }
 function closeSheet() { $sheet.hidden = true; }
@@ -345,7 +348,9 @@ function renderUpcoming() {
     .sort((a, b) => (a.d?.iso ?? '9999').localeCompare(b.d?.iso ?? '9999'));
   const wd = ['日', '月', '火', '水', '木', '金', '土'];
   $main.innerHTML = `<h1>発売予定</h1>
-    <p class="muted">本棚にある作品の次の巻です。電子版の発売日を出し、まだ分からない時は紙の本の日付を出します。</p>
+    <p class="muted">本棚にある作品の次の巻です。${hasEbookDates()
+      ? '電子版の発売日を出し、まだ分からない時は紙の本の日付を出します。'
+      : '紙の本の発売日です。電子版は同じ日か、少し遅れて出ることがあります。'}</p>
     ${list.length ? `<ul class="cal">${list.map(({ w, d }) => {
       const dt = d ? new Date(`${d.iso}T00:00:00`) : null;
       const day = d?.exact ? `${dt.getMonth() + 1}/${dt.getDate()}<small>${dt.getFullYear()}年 ${wd[dt.getDay()]}曜<br>${d.source}</small>`
@@ -389,7 +394,9 @@ function renderSettings() {
       <p class="muted">本の情報は1日取り置いています。最新の情報をすぐに見たい時に消してください。</p>
       <div class="row-actions"><button class="btn ghost" data-act="clear-cache">取り置きを消す</button></div>
     </section>
-    <p class="muted" style="margin-top:20px">Mybook検索${isDemo ? '（お試し版）' : ''}・本の情報：楽天ブックス／楽天Kobo</p>`;
+    <p class="muted" style="margin-top:20px">Mybook検索・本の情報：${sourceName()}${hasEbookDates() ? '' : `のAPIを利用しています。
+      国立国会図書館の書誌データは <a href="https://creativecommons.org/licenses/by/4.0/deed.ja" target="_blank" rel="noopener">CC BY 4.0</a>、
+      発売前の本の情報は出版情報登録センター（JPRO）によるものです。表紙：Google Books`}</p>`;
 }
 
 async function runImport(entries) {
@@ -409,7 +416,7 @@ async function runImport(entries) {
         store.setSetting('importNotFound', [...store.getSetting('importNotFound', []), e.title]);
       }
     } catch (err) {
-      if (/鍵|インターネット/.test(err.message)) { toast(err.message); break; }
+      if (/鍵|インターネット|混み合って/.test(err.message)) { toast(err.message); break; }
     }
     state.job.done++;
     store.setSetting('importQueue', store.getSetting('importQueue', []).filter((x) => x.title !== e.title));

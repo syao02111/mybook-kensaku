@@ -1,7 +1,7 @@
 // 電子版（楽天Kobo）の発売日を、紙の巻に突き合わせる
 import { parseVolume, baseTitle } from './volume.js';
 import { parseSalesDate } from './date.js';
-import { summarize } from './series.js';
+import { summarize, compactTitle } from './series.js';
 import { kindOf } from './kind.js';
 
 /** 判断に使う日付：電子があれば電子、無ければ紙 */
@@ -15,7 +15,7 @@ export function attachEbookDates(work, koboItems, today) {
   const byNo = new Map();
   for (const it of koboItems) {
     if (!it?.title || /分冊|単話|話売り/.test(it.title)) continue;
-    if (baseTitle(it.title) !== work.title) continue;
+    if (compactTitle(baseTitle(it.title)) !== compactTitle(work.title)) continue;
     // 漫画と小説で題名が同じ作品があるので、種類が合う物だけ使う（分からない物は使わない）
     if (kindOf(it) !== work.kind) continue;
     const d = parseSalesDate(it.salesDate);

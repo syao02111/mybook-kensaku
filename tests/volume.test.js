@@ -17,6 +17,11 @@ test('題名の終わりの数字を読む', () => {
 test('レーベルの括弧は巻番号として読まない', () => {
   assert.equal(parseVolume('転生したらスライムだった件（27） （シリウスKC）'), 27);
 });
+test('8.5巻のような巻番号と、丸数字を読む', () => {
+  assert.equal(parseVolume('転生したらスライムだった件 : 公式設定資料集 8.5'), 8.5);
+  assert.equal(parseVolume('とある時空の物語⑰'), 17);
+  assert.equal(baseTitle('とある時空の物語⑰'), 'とある時空の物語');
+});
 test('巻番号が無ければ null', () => {
   assert.equal(parseVolume('ある短編集'), null);
 });

@@ -1,7 +1,10 @@
 // 漫画か小説かの見分け
 
 /** @returns {'manga'|'novel'|null} */
-export function kindOf({ booksGenreId = '', size = '', koboGenreId = '' } = {}) {
+export function kindOf(item = {}) {
+  // 国会図書館の本は、読み取りの時に種類を決めてある（決められなかった物は null）
+  if ('kind' in item) return item.kind ?? null;
+  const { booksGenreId = '', size = '', koboGenreId = '' } = item;
   const ids = String(booksGenreId).split('/');
   if (ids.some((g) => g.startsWith('001001'))) return 'manga';
   if (ids.some((g) => g.startsWith('001017') || g.startsWith('001004'))) return 'novel';

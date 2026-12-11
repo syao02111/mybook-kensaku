@@ -5,7 +5,8 @@ const KANJI = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 
 /** 全角数字・全角括弧・全角空白を半角にそろえる */
 export function normalize(s) {
   return String(s ?? '')
-    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[０-９Ａ-Ｚａ-ｚ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[①-⑳]/g, (c) => ` ${c.charCodeAt(0) - 0x2460 + 1}`)
     .replace(/（/g, '(').replace(/）/g, ')')
     .replace(/　/g, ' ')
     .trim();
@@ -25,7 +26,7 @@ function stripLabels(s) {
 const PATTERNS = [
   /\((\d{1,4})\)\s*$/,          // 題名(27)
   /第?(\d{1,4})\s*巻/,          // 27巻 / 第3巻
-  /(\d{1,4})\s*[」』]?\s*$/,    // 題名 14 / 「…1」
+  /(\d{1,4}(?:\.\d)?)\s*[」』]?\s*$/,    // 題名 14 / 題名 8.5 / 「…1」
 ];
 
 export function parseVolume(title) {
@@ -43,6 +44,6 @@ export function baseTitle(title) {
   let t = stripLabels(normalize(title));
   t = t.replace(/\s*\(\d{1,4}\)\s*$/, '')
     .replace(/\s*第?\d{1,4}\s*巻.*$/, '')
-    .replace(/\s*\d{1,4}\s*$/, '');
+    .replace(/\s*\d{1,4}(?:\.\d)?\s*$/, '');
   return t.trim();
 }
