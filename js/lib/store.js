@@ -51,7 +51,10 @@ export function createStore(storage) {
     },
     totals() {
       const t = { manga: 0, novel: 0 };
-      for (const w of Object.values(data.works)) t[w.kind] += w.owned.length;
+      for (const w of Object.values(data.works)) {
+        if (w.kind in t) t[w.kind] += w.owned.length;
+        else if (w.kind === 'wait') t.wait = (t.wait ?? 0) + w.owned.length; // 取り込みの確認待ち
+      }
       return t;
     },
     getSetting: (k, def) => (k in data.settings ? data.settings[k] : def),

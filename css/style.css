@@ -53,6 +53,7 @@ p { margin: 0 0 12px; }
 }
 .obi.manga { background: var(--manga); }
 .obi.novel { background: var(--novel); }
+.obi.wait { background: var(--ink-2); }
 
 /* ボタン */
 .btn {
@@ -84,6 +85,8 @@ p { margin: 0 0 12px; }
 .work::before { content: ""; position: absolute; left: 0; top: 16px; bottom: 16px; width: 3px; }
 .work.manga::before { background: var(--manga); }
 .work.novel::before { background: var(--novel); }
+.work.wait::before { background: var(--rule); }
+.work.wait .muted { font-size: 13px; margin: 6px 0 0; }
 .work .title { font-family: var(--mincho); font-weight: 700; font-size: 17px; line-height: 1.45; margin: 6px 0 4px; }
 .work .sentence { font-size: 14px; margin: 0 0 6px; }
 .work .meta { font-size: 13px; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 4px 12px; }
@@ -99,12 +102,13 @@ p { margin: 0 0 12px; }
 .no-covers .work .cover { display: none; }
 
 /* 合計 */
-.totals { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--rule); margin-bottom: 14px; }
+.totals { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--rule); margin-bottom: 14px; }
 .totals div { padding: 12px 0 10px; }
 .totals div + div { border-left: 1px solid var(--rule); padding-left: 16px; }
 .totals b { font-family: var(--mincho); font-size: 34px; line-height: 1; margin-right: 4px; }
 .totals .k-manga b { color: var(--manga); }
 .totals .k-novel b { color: var(--novel); }
+.totals .k-wait b { color: var(--ink-2); }
 
 .chips { display: flex; gap: 6px; margin: 8px 0; }
 .chip { border: 1px solid var(--rule); background: var(--paper); border-radius: 999px; padding: 4px 14px; font-size: 14px; cursor: pointer; }

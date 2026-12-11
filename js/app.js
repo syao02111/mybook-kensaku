@@ -1,7 +1,7 @@
 // Mybook検索 画面
 import { createStore, nextToBuy } from './lib/store.js';
 import { parseShelfText } from './lib/importText.js';
-import { runImportQueue } from './lib/importer.js';
+import { runImportQueue, enqueueImport } from './lib/importer.js';
 import { effectiveDate } from './lib/ebook.js';
 import { KIND_LABEL } from './lib/kind.js';
 import { searchOverview, fetchWork, refreshWork, findWorkForTitle, hasKeys, hasEbookDates, sourceName, pruneCache, todayISO } from './api.js';
@@ -121,7 +121,22 @@ function hasNew(w) {
   return o.length > 0 && w.latest != null && w.latest > Math.max(...o);
 }
 
+/** 取り込み中の仮の行（本の情報はまだ）。押すとその作品名で検索する */
+function waitRow(w) {
+  const nos = w.owned;
+  const span = nos.length ? (nos.length > 1 && nos.at(-1) - nos[0] + 1 === nos.length ? `${nos[0]}〜${nos.at(-1)}巻` : `${nos.join('・')}巻`) : '';
+  return `<li><div class="work wait">
+    <div class="cover"><span class="ph"></span></div>
+    <div><span class="obi wait">${w.notFound ? '見つからず' : '確認中'}</span>
+      <p class="title">${esc(w.title)}</p>
+      <div class="meta"><span>持っている巻：${span}</span></div>
+      <p class="muted">${w.notFound ? '本の情報が見つかりませんでした。作品名を変えて検索し、本棚に入れ直してください。' : '本の情報を取りに行っています。しばらくすると、最新巻などが出ます。'}</p>
+      ${w.notFound ? `<div class="row-actions"><button class="btn small" data-act="search-title" data-title="${esc(w.title)}">この名前で検索</button>
+        <button class="btn ghost small" data-act="drop-wait" data-key="${esc(w.key)}">本棚から外す</button></div>` : ''}
+    </div></div></li>`;
+}
 function shelfRow(w) {
+  if (w.kind === 'wait') return waitRow(w);
   const lv = latestVol(w);
   const buy = nextToBuy(w, w.owned);
   const total = w.latest ?? 0;
@@ -148,7 +163,8 @@ function renderShelf() {
   $main.innerHTML = `${notices()}
     <h1>本棚</h1>
     <div class="totals"><div class="k-manga"><b>${t.manga}</b>冊<br><span class="muted">漫画</span></div>
-      <div class="k-novel"><b>${t.novel}</b>冊<br><span class="muted">小説</span></div></div>
+      <div class="k-novel"><b>${t.novel}</b>冊<br><span class="muted">小説</span></div>
+      ${t.wait ? `<div class="k-wait"><b>${t.wait}</b>冊<br><span class="muted">確認中</span></div>` : ''}</div>
     ${importStatus()}
     <div class="chips">${chip('all', 'すべて')}${chip('manga', '漫画')}${chip('novel', '小説')}</div>
     ${store.listWorks().length ? `<div class="row-actions">
@@ -373,7 +389,12 @@ function renderSettings() {
   $main.innerHTML = `<h1>設定</h1>
     <section class="setting"><h2>ebookjapan の本棚を取り込む</h2>
       <p class="muted">持っている巻に、まとめて印を付けます。パスワードは使いません。</p>
-      <ol class="muted"><li>ebookjapan で本棚の画面を開く</li><li>本棚の文字を長押しして、全部選んでコピーする</li><li>下の欄に貼り付けて「読み取る」を押す</li></ol>
+      <p class="muted"><b>パソコンがあると楽です。</b></p>
+      <ol class="muted"><li>パソコンで ebookjapan のサイトを開き、本棚（または注文履歴）を出す</li>
+        <li>キーボードの Ctrl と A を一緒に押して全部選び、Ctrl と C でコピーする</li>
+        <li>LINE の自分あてなどに貼って送り、iPhone でその文字をコピーする</li>
+        <li>下の欄に貼り付けて「読み取る」を押す</li></ol>
+      <p class="muted">iPhone だけでやる時は、Safari で本棚を開き、文字を長押しして選べる所までコピーします。何回かに分けて貼っても、前の分に足されていきます。「1〜17巻」のような書き方も読めます。</p>
       ${job ? importStatus()
         : prev ? `<p>${prev.entries.length}作品を読み取りました${prev.skipped ? `（読み取れなかった行：${prev.skipped}行）` : ''}。入れない物は印を外してください。</p>
           <ul class="checklist">${prev.entries.map((e, i) => `<li><label><input type="checkbox" data-pick="${i}" checked>
@@ -402,11 +423,11 @@ function renderSettings() {
 
 /** 取り込み待ちの行列に足して、自動で進める（止まっても次に開いた時に続きから） */
 function runImport(entries) {
-  const queue = store.getSetting('importQueue', []);
-  if (!queue.length) store.setSetting('importNotFound', []);
-  const have = new Set(queue.map((x) => x.title));
-  store.setSetting('importQueue', [...queue, ...entries.filter((e) => !have.has(e.title))]);
+  if (!store.getSetting('importQueue', []).length) store.setSetting('importNotFound', []);
+  enqueueImport(store, entries);
   state.importPreview = null;
+  toast(`${entries.length}作品を本棚に入れました。本の情報は少しずつ取りに行きます`);
+  location.hash = '#/shelf';
   startImport();
 }
 function startImport() {
@@ -523,7 +544,9 @@ $main.addEventListener('click', (e) => {
       break;
     case 'hide-install': store.setSetting('hideInstall', true); route(); break;
     case 'export': exportFile(); break;
-    case 'refresh': runRefresh(store.listWorks().map((w) => w.key)); break;
+    case 'refresh': runRefresh(store.listWorks().filter((w) => w.kind !== 'wait').map((w) => w.key)); break;
+    case 'search-title': location.hash = '#/search'; doSearch(e.target.closest('[data-act]').dataset.title); break;
+    case 'drop-wait': store.removeWork(e.target.closest('[data-act]').dataset.key); route(); break;
     case 'refresh-resume': runRefresh(store.getSetting('refreshQueue', [])); break;
     case 'covers': store.setSetting('covers', !store.getSetting('covers', true)); applyCovers(); route(); break;
     case 'clear-cache': pruneCache(true); toast('取り置きを消しました'); break;

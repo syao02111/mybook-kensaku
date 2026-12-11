@@ -14,3 +14,15 @@ test('巻番号の無い行と日付の行は読み飛ばして数える', () =>
 test('空の文字は何も返さない', () => {
   assert.deepEqual(parseShelfText('  \n'), { entries: [], skipped: 0 });
 });
+test('「1-17巻」「1〜17巻」のまとめた書き方は、1巻から17巻までとして読む', () => {
+  const r = parseShelfText('薬屋のひとりごと 1-3巻\nダンジョン飯 1〜2巻\n転スラ 2～3\n');
+  assert.deepEqual(r.entries, [
+    { title: '薬屋のひとりごと', volumes: [1, 2, 3] },
+    { title: 'ダンジョン飯', volumes: [1, 2] },
+    { title: '転スラ', volumes: [2, 3] },
+  ]);
+});
+test('行の頭の【…】は作品名から外す', () => {
+  const r = parseShelfText('【電子限定特典付き】薬屋のひとりごと 5巻\n薬屋のひとりごと 6巻');
+  assert.deepEqual(r.entries, [{ title: '薬屋のひとりごと', volumes: [5, 6] }]);
+});

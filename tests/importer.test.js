@@ -67,3 +67,48 @@ test('進み具合を知らせる', async () => {
   await runImportQueue({ store, find: async (t) => work(t), sleep: async () => {}, onProgress: (p) => seen.push(p.left) });
   assert.deepEqual(seen, [1, 0]);
 });
+
+test('取り込みを始めると、本の情報を取る前に仮の行が本棚に入る', async () => {
+  const { enqueueImport, placeholderKey } = await import('../js/lib/importer.js');
+  const store = createStore(memStorage());
+  enqueueImport(store, [{ title: '薬屋のひとりごと', volumes: [1, 2] }]);
+  const p = store.getWork(placeholderKey('薬屋のひとりごと'));
+  assert.equal(p.kind, 'wait');
+  assert.deepEqual(p.owned, [1, 2]);
+  assert.deepEqual(store.getSetting('importQueue', []), [{ title: '薬屋のひとりごと', volumes: [1, 2] }]);
+});
+
+test('何回かに分けて貼っても、待ち行列と仮の行に巻を足していく', async () => {
+  const { enqueueImport, placeholderKey } = await import('../js/lib/importer.js');
+  const store = createStore(memStorage());
+  enqueueImport(store, [{ title: 'A', volumes: [1] }]);
+  enqueueImport(store, [{ title: 'A', volumes: [2] }, { title: 'B', volumes: [1] }]);
+  assert.deepEqual(store.getSetting('importQueue', []), [{ title: 'A', volumes: [1, 2] }, { title: 'B', volumes: [1] }]);
+  assert.deepEqual(store.getWork(placeholderKey('A')).owned, [1, 2]);
+});
+
+test('本の情報が取れたら、仮の行を本物の作品に入れ替える', async () => {
+  const { enqueueImport, placeholderKey } = await import('../js/lib/importer.js');
+  const store = createStore(memStorage());
+  enqueueImport(store, [{ title: 'A', volumes: [1, 2] }]);
+  await runImportQueue({ store, find: async (t) => work(t), sleep: async () => {} });
+  assert.equal(store.hasWork(placeholderKey('A')), false);
+  assert.deepEqual(store.getWork('manga:A').owned, [1, 2]);
+});
+
+test('見つからなかった作品は、仮の行に印を付けて巻の記録を残す', async () => {
+  const { enqueueImport, placeholderKey } = await import('../js/lib/importer.js');
+  const store = createStore(memStorage());
+  enqueueImport(store, [{ title: 'X', volumes: [3] }]);
+  await runImportQueue({ store, find: async () => null, sleep: async () => {} });
+  const p = store.getWork(placeholderKey('X'));
+  assert.equal(p.notFound, true);
+  assert.deepEqual(p.owned, [3]);
+});
+
+test('仮の行は漫画・小説の冊数に数えない', async () => {
+  const { enqueueImport } = await import('../js/lib/importer.js');
+  const store = createStore(memStorage());
+  enqueueImport(store, [{ title: 'A', volumes: [1, 2] }]);
+  assert.deepEqual(store.totals(), { manga: 0, novel: 0, wait: 2 });
+});

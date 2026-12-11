@@ -1,5 +1,5 @@
 // アプリ本体を取り置き、電波が弱くても開けるようにする（楽天への問い合わせは取り置かない）
-const VERSION = 'mybook-v4';
+const VERSION = 'mybook-v5';
 const FILES = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
   'js/app.js', 'js/api.js', 'js/config.js', 'js/demo.js', 'js/covers.js',
