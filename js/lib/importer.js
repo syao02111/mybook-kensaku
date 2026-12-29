@@ -3,8 +3,8 @@
 
 import { compactTitle } from './series.js';
 
-const RETRY = /混み合って|インターネット/;
-const DEFAULT_WAITS = [60_000, 120_000, 300_000, 600_000];
+export const RETRY = /混み合って|インターネット/;
+export const DEFAULT_WAITS = [60_000, 120_000, 300_000, 600_000];
 
 /** 本の情報を取る前に本棚へ置く「仮の行」の鍵 */
 export const placeholderKey = (title) => `wait:${compactTitle(title)}`;

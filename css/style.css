@@ -148,12 +148,52 @@ p { margin: 0 0 12px; }
 .pager a[aria-current="page"] { background: var(--ink); color: #fff; border-color: var(--ink); }
 
 /* 発売予定 */
-.cal { list-style: none; padding: 0; margin: 0; }
-.cal li { display: grid; grid-template-columns: 76px 1fr; gap: 14px; padding: 14px 0; border-bottom: 1px solid var(--rule); }
-.cal .day { font-family: var(--mincho); font-size: 26px; font-weight: 700; line-height: 1.1; }
-.cal .day small { display: block; font-family: var(--gothic); font-size: 12px; color: var(--ink-2); font-weight: 400; }
-.cal a { text-decoration: none; }
-.cal .t { font-family: var(--mincho); font-weight: 700; }
+.count { font-family: var(--gothic); font-size: 14px; font-weight: 400; color: var(--ink-2); margin-left: 10px; }
+.row-actions > .muted { align-self: center; }
+.month-link { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 14px; margin: 0 0 14px; border-radius: 10px; background: var(--manga-wash); text-decoration: none; }
+.month-link b { font-family: var(--mincho); font-size: 22px; line-height: 1; color: var(--manga); }
+
+.rels { list-style: none; margin: 0; padding: 0; }
+.rel {
+  display: grid; grid-template-columns: 52px 1fr; gap: 14px; width: 100%; padding: 12px 0; text-align: left;
+  background: none; border: 0; border-bottom: 1px solid var(--rule); cursor: pointer;
+}
+.rel-body { display: grid; gap: 3px; align-content: start; min-width: 0; }
+.rel-when { font-family: var(--mincho); font-weight: 700; font-size: 18px; line-height: 1.4; }
+.rel-when small { font-family: var(--gothic); font-weight: 400; font-size: 12px; color: var(--ink-2); margin-left: 6px; }
+.rel .t { font-size: 15px; line-height: 1.5; overflow-wrap: anywhere; }
+.rel .ph { font-size: 16px; }
+.rel-meta { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--ink-2); }
+.rel-meta .out { color: var(--manga); font-weight: 700; }
+.no-covers .rel { grid-template-columns: 1fr; }
+.no-covers .rel .cover { display: none; }
+
+.cal-box { border: 1px solid var(--rule); border-radius: 12px; padding: 10px 10px 4px; }
+.cal-head { display: flex; align-items: center; justify-content: space-between; }
+.cal-head h2 { margin: 0; font-size: 20px; }
+.cal-nav { width: 44px; height: 44px; display: grid; place-items: center; background: none; border: 0; border-radius: 50%; cursor: pointer; }
+.cal-nav svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.month { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.month th { font-size: 12px; font-weight: 400; color: var(--ink-2); padding: 4px 0; }
+.month td { padding: 1px; vertical-align: top; }
+.month .d {
+  display: flex; flex-direction: column; align-items: center; gap: 3px; width: 100%; height: 48px; padding: 5px 0 0;
+  font-size: 15px; line-height: 1.2; color: var(--ink-2); border: 1px solid transparent; border-radius: 8px; background: none;
+}
+.month .has { background: var(--wash); color: var(--ink); font-weight: 700; cursor: pointer; }
+.month .today { border-color: var(--ink); }
+.month .has[aria-pressed="true"] { background: var(--ink); color: #fff; }
+.marks { display: flex; gap: 2px; }
+.marks i { min-width: 16px; padding: 2px 3px; border-radius: 3px; font: 700 11px/1 var(--gothic); color: #fff; }
+.marks .manga, .legend .manga { background: var(--manga); }
+.marks .novel, .legend .novel { background: var(--novel); }
+.month .has[aria-pressed="true"] .novel { background: #fff; color: var(--novel); }
+.legend { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; margin: 8px 4px; min-height: 32px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+.legend .btn { margin-left: auto; }
+.cal-box .rels { border-top: 1px solid var(--rule); padding: 0 4px; }
+.cal-box .rels li:last-child .rel { border-bottom: 0; }
+.cal-hint { margin: 4px 4px 10px; }
 
 /* お知らせ */
 .note { border: 1px solid var(--rule); border-radius: 12px; padding: 14px 16px; margin: 0 0 16px; font-size: 14px; }

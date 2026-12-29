@@ -3,6 +3,8 @@ import { createStore, nextToBuy } from './lib/store.js';
 import { parseShelfText } from './lib/importText.js';
 import { runImportQueue, enqueueImport } from './lib/importer.js';
 import { createWakeKeeper } from './lib/wake.js';
+import { runRefreshQueue, rollForward } from './lib/refresher.js';
+import { listReleases, inMonth, monthGrid, shiftMonth, daysUntil } from './lib/calendar.js';
 
 const wake = createWakeKeeper(navigator);
 import { effectiveDate } from './lib/ebook.js';
@@ -20,9 +22,11 @@ const state = {
   q: '', results: null, loading: false, error: '',
   works: new Map(),       // 検索や作品ページで取った作品（本棚に入っていない物も）
   loadingWork: new Set(),
-  job: null,              // 新刊の確認 {kind:'refresh', done, total}
+  job: null,              // 新刊の確認 {done, total, waitingMs}
   importJob: null,        // 本棚の取り込み {done, total, waitingMs}
   importPreview: null,
+  cal: { ym: null, day: null }, // 見ている月と、押した日
+  stale: false,           // 巻の情報を開いている間に描き直しを待たせている
 };
 
 /* ---------- 小さな道具 ---------- */
@@ -160,49 +164,70 @@ function renderShelf() {
   const works = store.listWorks()
     .filter((w) => filter === 'all' || w.kind === filter)
     .sort((a, b) => (hasNew(b) - hasNew(a)) || a.title.localeCompare(b.title, 'ja'));
-  const pending = store.getSetting('refreshQueue', []);
+  const fresh = inMonth(listReleases(store.listWorks(), todayISO()), todayISO().slice(0, 7)).length;
   const chip = (v, label) => `<button class="chip" data-filter="${v}" aria-pressed="${filter === v}">${label}</button>`;
-  const job = state.job?.kind === 'refresh' ? state.job : null;
   $main.innerHTML = `${notices()}
     <h1>本棚</h1>
     <div class="totals"><div class="k-manga"><b>${t.manga}</b>冊<br><span class="muted">漫画</span></div>
       <div class="k-novel"><b>${t.novel}</b>冊<br><span class="muted">小説</span></div>
       ${t.wait ? `<div class="k-wait"><b>${t.wait}</b>冊<br><span class="muted">確認中</span></div>` : ''}</div>
+    ${fresh ? `<a class="month-link" href="#/upcoming"><span>今月の新刊 <b>${fresh}</b>冊</span><span class="muted">見る</span></a>` : ''}
     ${importStatus()}
     <div class="chips">${chip('all', 'すべて')}${chip('manga', '漫画')}${chip('novel', '小説')}</div>
-    ${store.listWorks().length ? `<div class="row-actions">
-      ${job ? `<span class="muted">新刊を確かめています… ${job.done} / ${job.total} 作品</span>`
-        : pending.length ? `<button class="btn small" data-act="refresh-resume">新刊の確認を続きから（残り${pending.length}作品）</button>`
-        : `<button class="btn ghost small" data-act="refresh">新刊が出ていないか確かめる</button>`}
-    </div>${job ? `<div class="progress"><i style="width:${(job.done / job.total) * 100}%"></i></div>` : ''}` : ''}
+    ${refreshStatus()}
     ${works.length ? `<ul class="works">${works.map(shelfRow).join('')}</ul>`
       : `<div class="empty"><p>まだ本棚に作品がありません。<br>検索して「本棚に入れる」を押すか、設定から ebookjapan の本棚を取り込めます。</p>
          <a class="btn" href="#/search">作品を検索する</a></div>`}`;
 }
 
-async function runRefresh(keys) {
-  if (state.job) return;
-  store.setSetting('refreshQueue', keys);
-  state.job = { kind: 'refresh', done: 0, total: keys.length };
-  rerender('shelf');
-  let failed = 0;
-  for (const key of keys) {
-    const w = store.getWork(key);
-    if (w) {
-      try { store.saveWork(await refreshWork(w)); } catch (e) { failed++; if (/鍵|インターネット|混み合って/.test(e.message)) { toast(e.message); break; } }
-    }
-    state.job.done++;
-    store.setSetting('refreshQueue', store.getSetting('refreshQueue', []).filter((k) => k !== key));
-    rerender('shelf');
-  }
+/** 新刊の確認を待ち行列に入れて、自動で進める（止まっても次に開いた時に続きから） */
+function runRefresh() {
+  store.setSetting('refreshQueue', store.listWorks().filter((w) => w.kind !== 'wait').map((w) => w.key));
+  startRefresh();
+}
+function startRefresh() {
   const left = store.getSetting('refreshQueue', []).length;
-  state.job = null;
-  toast(left ? `途中で止まりました（残り${left}作品）` : failed ? `確かめ終わりました（${failed}作品は取れませんでした）` : '新刊の確認が終わりました');
-  rerender('shelf');
+  if (state.job || !left) return;
+  state.job = { done: 0, total: left, waitingMs: 0 };
+  const redraw = () => { rerender('shelf'); rerender('upcoming'); };
+  redraw();
+  wake.hold();
+  runRefreshQueue({
+    store,
+    refresh: refreshWork,
+    onProgress: ({ left: rest, waitingMs }) => {
+      const j = state.job;
+      if (!waitingMs) j.done++;
+      j.waitingMs = waitingMs ?? 0;
+      j.total = j.done + rest;
+      redraw();
+    },
+  }).then((failed) => {
+    store.setSetting('lastRefresh', Date.now());
+    toast(failed ? `確かめ終わりました（${failed}作品は取れませんでした）` : '新刊の確認が終わりました');
+  }).catch((e) => toast(e.message)).finally(() => { state.job = null; releaseWake(); redraw(); });
+}
+/** 取り込みと新刊の確認の両方が終わったら、画面が消えるのを許す */
+function releaseWake() { if (!state.job && !state.importJob) wake.let(); }
+
+function refreshStatus() {
+  if (!store.listWorks().some((w) => w.kind !== 'wait')) return '';
+  const j = state.job;
+  if (!j) {
+    const last = store.getSetting('lastRefresh', 0);
+    return `<div class="row-actions"><button class="btn ghost small" data-act="refresh">新刊が出ていないか確かめる</button>
+      ${last ? `<span class="muted">前回：${new Date(last).toLocaleDateString('ja-JP')}</span>` : ''}</div>`;
+  }
+  const wait = j.waitingMs ? `<br>国会図書館が混んでいるか、通信が切れています。${Math.round(j.waitingMs / 60000)}分ほど待ってから自動でやり直します。` : '';
+  return `<p class="muted" style="margin:0">新刊を確かめています… ${j.done} / ${j.total} 作品${wait}<br>途中でアプリを閉じても、次に開いた時に続きから進みます。</p>
+    <div class="progress"><i style="width:${(j.done / Math.max(1, j.total)) * 100}%"></i></div>`;
 }
 function rerender(tab) {
   const cur = (location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]) || 'shelf';
-  if (cur === tab) route();
+  if (cur !== tab) return;
+  // 巻の情報を見ている間は、勝手に閉じないように後回しにする
+  if (!$sheet.hidden) { state.stale = true; return; }
+  route();
 }
 
 /* ---------- 検索 ---------- */
@@ -349,9 +374,14 @@ function openSheet(key, no) {
   fillCovers($sheet);
   $sheet.querySelector('[data-sheet-own]').focus();
 }
-function closeSheet() { $sheet.hidden = true; }
+function closeSheet() { $sheet.hidden = true; state.stale = false; }
+function dismissSheet() {
+  const stale = state.stale;
+  closeSheet();
+  if (stale) route();
+}
 $sheet.addEventListener('click', (e) => {
-  if (e.target.closest('[data-close]')) return closeSheet();
+  if (e.target.closest('[data-close]')) return dismissSheet();
   const b = e.target.closest('[data-sheet-own]');
   if (b) {
     const key = $sheet.dataset.key;
@@ -361,26 +391,90 @@ $sheet.addEventListener('click', (e) => {
     route();
   }
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$sheet.hidden) dismissSheet(); });
 
 /* ---------- 発売予定 ---------- */
+const WD = ['日', '月', '火', '水', '木', '金', '土'];
+const monthLabel = (ym) => { const [y, m] = ym.split('-').map(Number); return `${y}年${m}月`; };
+function moveMonth(n) {
+  state.cal = { ym: shiftMonth(state.cal.ym ?? todayISO().slice(0, 7), n), day: null };
+  route();
+  $main.querySelector(`[data-act="cal-${n < 0 ? 'prev' : 'next'}"]`)?.focus({ preventScroll: true });
+}
+
+/** 発売日の1行。押すと、持っている印や ebookjapan を開く窓が出る */
+function releaseRow(r, today) {
+  const [, m, d] = r.iso.split('-').map(Number);
+  const when = r.exact ? `${m}月${d}日（${WD[new Date(`${r.iso}T00:00:00`).getDay()]}）` : `${r.label}（${r.month ? '日にち' : '月'}は未定）`;
+  const left = daysUntil(r.iso, today);
+  const status = r.owned ? '<span class="have">持っている</span>'
+    : r.released ? '<span class="out">発売済み</span>'
+    : r.exact && left <= 31 ? `<span>あと${left}日</span>` : '';
+  return `<li><button type="button" class="rel ${r.kind}" data-rel="${esc(r.key)}" data-no="${r.no}">
+    ${coverHtml(r.vol, `${r.title} ${r.no}巻の表紙`)}
+    <span class="rel-body"><span class="rel-when">${when}<small>${r.source}</small></span>
+      <span class="t">${esc(r.title)} ${r.no}巻</span>
+      <span class="rel-meta">${obi(r.kind)}${status}</span></span></button></li>`;
+}
+const releaseList = (list, today) => `<ul class="rels">${list.map((r) => releaseRow(r, today)).join('')}</ul>`;
+
+function calendarHtml(all, today) {
+  const nowYm = today.slice(0, 7);
+  const ym = state.cal.ym ?? nowYm;
+  const list = inMonth(all, ym);
+  const byDay = Map.groupBy ? Map.groupBy(list.filter((r) => r.exact), (r) => r.iso)
+    : list.filter((r) => r.exact).reduce((m, r) => m.set(r.iso, [...(m.get(r.iso) ?? []), r]), new Map());
+  const cell = (iso) => {
+    if (!iso) return '<td></td>';
+    const n = Number(iso.slice(8));
+    const books = byDay.get(iso);
+    const now = iso === today ? ' today' : '';
+    if (!books) return `<td><span class="d${now}">${n}</span></td>`;
+    const count = (k) => books.filter((b) => b.kind === k).length;
+    const marks = ['manga', 'novel'].filter(count).map((k) => `<i class="${k}">${count(k)}</i>`).join('');
+    const label = ['manga', 'novel'].filter(count).map((k) => `${KIND_LABEL[k]}${count(k)}冊`).join('、');
+    return `<td><button type="button" class="d has${now}" data-day="${iso}" aria-pressed="${state.cal.day === iso}" aria-label="${n}日 ${label}">${n}<span class="marks">${marks}</span></button></td>`;
+  };
+  const picked = state.cal.day ? byDay.get(state.cal.day) : null;
+  const below = picked ? releaseList(picked, today)
+    : ym !== nowYm && list.length ? releaseList(list, today)
+    : `<p class="muted cal-hint">${list.some((r) => r.exact) ? '色の付いた日を押すと、その日に出る本が表示されます。' : list.length ? '日にちが決まっている本はありません。' : `${monthLabel(ym)}に発売される本は、いま分かっている中にはありません。`}</p>`;
+  return `<section class="cal-box" aria-label="発売日のカレンダー">
+    <div class="cal-head"><button type="button" class="cal-nav" data-act="cal-prev" aria-label="前の月"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg></button>
+      <h2 aria-live="polite">${monthLabel(ym)}</h2>
+      <button type="button" class="cal-nav" data-act="cal-next" aria-label="次の月"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button></div>
+    <table class="month"><thead><tr>${WD.map((w) => `<th scope="col">${w}</th>`).join('')}</tr></thead>
+      <tbody>${monthGrid(ym).map((w) => `<tr>${w.map(cell).join('')}</tr>`).join('')}</tbody></table>
+    <p class="legend"><span><i class="manga"></i>漫画</span><span><i class="novel"></i>小説</span><span class="muted">数字は冊数</span>
+      ${ym !== nowYm ? '<button type="button" class="btn ghost small" data-act="cal-today">今月に戻る</button>' : ''}</p>
+    ${below}</section>`;
+}
+
 function renderUpcoming() {
-  const list = store.listWorks().filter((w) => w.next)
-    .map((w) => ({ w, d: effectiveDate(w.next) }))
-    .sort((a, b) => (a.d?.iso ?? '9999').localeCompare(b.d?.iso ?? '9999'));
-  const wd = ['日', '月', '火', '水', '木', '金', '土'];
+  const today = todayISO();
+  const nowYm = today.slice(0, 7);
+  const works = store.listWorks();
+  const all = listReleases(works, today);
+  const month = inMonth(all, nowYm);
+  const later = all.filter((r) => !r.released && r.month !== nowYm);
+  const waiting = works.filter((w) => w.kind === 'wait' && !w.notFound).length;
+  if (!works.length) {
+    $main.innerHTML = `<h1>発売予定</h1><div class="empty"><p>本棚に作品を入れると、新刊の発売日がここに出ます。</p>
+      <a class="btn" href="#/search">作品を検索する</a></div>`;
+    return;
+  }
   $main.innerHTML = `<h1>発売予定</h1>
-    <p class="muted">本棚にある作品の次の巻です。${hasEbookDates()
+    <p class="muted">本棚にある作品の新刊です。${hasEbookDates()
       ? '電子版の発売日を出し、まだ分からない時は紙の本の日付を出します。'
       : '紙の本の発売日です。電子版は同じ日か、少し遅れて出ることがあります。'}</p>
-    ${list.length ? `<ul class="cal">${list.map(({ w, d }) => {
-      const dt = d ? new Date(`${d.iso}T00:00:00`) : null;
-      const day = d?.exact ? `${dt.getMonth() + 1}/${dt.getDate()}<small>${dt.getFullYear()}年 ${wd[dt.getDay()]}曜<br>${d.source}</small>`
-        : `<span style="font-size:17px">${esc(d?.label ?? '未定')}</span><small>${esc(d?.source ?? '')}</small>`;
-      return `<li><div class="day">${day}</div><a href="${workHref(w.key)}">${obi(w.kind)}
-        <div class="t">${esc(w.title)} ${w.next.no}巻</div><div class="muted">${w.owned.length}冊を持っている</div></a></li>`;
-    }).join('')}</ul>`
-      : '<div class="empty"><p>本棚の作品に、発売予定の巻はまだありません。<br>本棚で「新刊が出ていないか確かめる」を押すと、最新の予定を取りに行きます。</p></div>'}`;
+    ${waiting ? `<p class="muted">確認中の${waiting}作品は、本の情報が取れてからここに出ます。</p>` : ''}
+    ${refreshStatus()}
+    <h2>今月の新刊${month.length ? `<small class="count">${month.length}冊</small>` : ''}</h2>
+    ${month.length ? releaseList(month, today) : `<p class="muted">${monthLabel(nowYm)}に発売される本は、いま分かっている中にはありません。</p>`}
+    <h2>カレンダー</h2>
+    ${calendarHtml(all, today)}
+    <h2>来月より先の予定</h2>
+    ${later.length ? releaseList(later, today) : '<p class="muted">来月より先の発売日は、まだ出ていません。</p>'}`;
 }
 
 /* ---------- 設定 ---------- */
@@ -453,7 +547,7 @@ function startImport() {
   }).then(() => {
     const miss = store.getSetting('importNotFound', []).length;
     toast(miss ? `取り込みが終わりました（見つからなかった作品：${miss}）` : '取り込みが終わりました');
-  }).catch((e) => toast(e.message)).finally(() => { state.importJob = null; wake.let(); redraw(); });
+  }).catch((e) => toast(e.message)).finally(() => { state.importJob = null; releaseWake(); redraw(); });
 }
 function importStatus() {
   const j = state.importJob;
@@ -525,6 +619,17 @@ $main.addEventListener('click', (e) => {
   const filter = e.target.closest('[data-filter]');
   if (filter) { store.setSetting('shelfFilter', filter.dataset.filter); return route(); }
 
+  const day = e.target.closest('[data-day]');
+  if (day) {
+    const d = day.dataset.day;
+    state.cal.day = state.cal.day === d ? null : d;
+    route();
+    $main.querySelector(`[data-day="${d}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  const rel = e.target.closest('[data-rel]');
+  if (rel) return openSheet(rel.dataset.rel, Number(rel.dataset.no));
+
   const own = e.target.closest('[data-own]');
   if (own) {
     const key = $main.dataset.work;
@@ -548,10 +653,12 @@ $main.addEventListener('click', (e) => {
       break;
     case 'hide-install': store.setSetting('hideInstall', true); route(); break;
     case 'export': exportFile(); break;
-    case 'refresh': runRefresh(store.listWorks().filter((w) => w.kind !== 'wait').map((w) => w.key)); break;
+    case 'refresh': runRefresh(); break;
+    case 'cal-prev': moveMonth(-1); break;
+    case 'cal-next': moveMonth(1); break;
+    case 'cal-today': state.cal = { ym: null, day: null }; route(); break;
     case 'search-title': location.hash = '#/search'; doSearch(e.target.closest('[data-act]').dataset.title); break;
     case 'drop-wait': store.removeWork(e.target.closest('[data-act]').dataset.key); route(); break;
-    case 'refresh-resume': runRefresh(store.getSetting('refreshQueue', [])); break;
     case 'covers': store.setSetting('covers', !store.getSetting('covers', true)); applyCovers(); route(); break;
     case 'clear-cache': pruneCache(true); toast('取り置きを消しました'); break;
     case 'import-parse': {
@@ -574,11 +681,16 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 pruneCache();
+rollForward(store, todayISO());
 applyCovers();
 route();
 startImport();
+startRefresh();
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   wake.again();
+  if (rollForward(store, todayISO())) rerender('shelf');
+  rerender('upcoming'); // 日付が変わっていることがある
   startImport();
+  startRefresh();
 });
